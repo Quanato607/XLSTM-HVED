@@ -6,7 +6,7 @@ import SimpleITK as sitk
 from itertools import chain, combinations
 from utils import prepare_validation
 from metrics import DiceRegion, DiceCoefficient, getHausdorff, getHausdorff_KD
-from RA_HVED import U_HVEDNet3D, U_HVEDConvNet3D, AbstractFusion3DUNet, AbstractHVED
+from RA_HVED import U_HVEDNet3D, U_HVEDConvNet3D, AbstractFusion3DUNet
 from U_Hemis import U_HeMIS
 from medpy.metric.binary import hd95
 """
@@ -141,7 +141,7 @@ def eval_overlap_save(validloader, model, subset_idx=14, draw=None, patch_size=8
                     idx = np.where(results[2] == 1) # edema
                     pred[idx] = 2
                     idx = np.where(results[3] == 1) # ET
-                    pred[idx] = 4 # ET
+                    pred[idx] = 3 # ET
                     
                 elif mode == 'sigmoid':
                     # sigmoid
@@ -156,7 +156,7 @@ def eval_overlap_save(validloader, model, subset_idx=14, draw=None, patch_size=8
                     pred[idx] = 1 # necrotic&NET
 #                     idx = np.where(results == 3) # ET
                     idx = np.where(results[2] == 1) # ET
-                    pred[idx] = 4 # ET
+                    pred[idx] = 3 # ET
                     
                     # postprocess
 #                     if np.sum(pred == 4) < 300:
@@ -205,7 +205,7 @@ def eval_entire_save(validloader, model, num_classes=4, verbose=False, mode='sig
                     idx = np.where(results[2] == 1) # edema
                     pred[idx] = 2
                     idx = np.where(results[3] == 1) # ET
-                    pred[idx] = 4 # ET
+                    pred[idx] = 3 # ET
                     
                 elif mode == 'sigmoid':
                     # sigmoid
@@ -216,7 +216,7 @@ def eval_entire_save(validloader, model, num_classes=4, verbose=False, mode='sig
                     idx = np.where(results[1] == 1) # TC
                     pred[idx] = 1 # necrotic&NET
                     idx = np.where(results[2] == 1) # ET
-                    pred[idx] = 4 # ET
+                    pred[idx] = 3 # ET
                 
                 preds.append(pred)
             preds = np.array(preds)
@@ -257,7 +257,7 @@ def eval_entire_save2(validloader, model, num_classes=4, verbose=False, mode='si
                 idx = np.where(results[:, 2] == 1) # edema
                 pred[idx] = 2
                 idx = np.where(results[:, 3] == 1) # ET
-                pred[idx] = 4 # ET
+                pred[idx] = 3 # ET
 
             elif mode == 'sigmoid':
                 # sigmoid
@@ -268,7 +268,7 @@ def eval_entire_save2(validloader, model, num_classes=4, verbose=False, mode='si
                 idx = np.where(results[:, 1] == 1) # TC
                 pred[idx] = 1 # necrotic&NET
                 idx = np.where(results[:, 2] == 1) # ET
-                pred[idx] = 4 # ET
+                pred[idx] = 3 # ET
                 
             preds = np.array(preds)
 
@@ -276,11 +276,45 @@ def eval_entire_save2(validloader, model, num_classes=4, verbose=False, mode='si
 
 
 
+def window_starts(size, width, stride):
+    if not 0 < stride <= width <= size:
+        raise ValueError("Expected 0 < stride <= patch size <= image size")
+    starts = list(range(0, size - width + 1, stride))
+    if starts[-1] != size - width:
+        starts.append(size - width)
+    return starts
+
+
+@torch.no_grad()
+def sliding_prediction(volume, model, subset, patch, stride, classes, draws=1, valid=True):
+    from itertools import product
+    patch = (patch,) * 3 if isinstance(patch, int) else tuple(patch)
+    stride = (stride,) * 3 if isinstance(stride, int) else tuple(stride)
+    shape = volume.shape[-3:]
+    starts = [window_starts(*axis) for axis in zip(shape, patch, stride)]
+    total = torch.zeros((1, classes, *shape))
+    counts = torch.zeros(shape, dtype=torch.int32)
+    device = next(model.parameters()).device
+    for start in product(*starts):
+        key = tuple(slice(x, x + w) for x, w in zip(start, patch))
+        crop = volume[(Ellipsis, *key)].float().to(device)
+        for _ in range(draws):
+            if isinstance(model, U_HeMIS):
+                pred, _ = model(crop)
+            else:
+                pred, _ = model(crop, subset_idx_list=[subset], valid=valid)
+            total[(Ellipsis, *key)] += pred.cpu()
+            counts[key] += 1
+    return total / counts
+
+
 def eval_overlap(validloader, model, subset_idx=14, draw=None, patch_size=80, overlap_stepsize=8, 
-                 batch_size=1, num_classes=4, verbose=False, save=False, dir_name='', return_preds=False):
+                 batch_size=1, num_classes=3, verbose=False, save=False, dir_name='', return_preds=False):
     """
     draw - randomly draw z
     """
+    if not len(validloader):
+        raise ValueError('No evaluation cases')
     va_eval = np.zeros((2, 3))
     dcR = DiceRegion()
     
@@ -308,77 +342,11 @@ def eval_overlap(validloader, model, subset_idx=14, draw=None, patch_size=80, ov
                 
                 _, D, H, W = x_batch[0].shape
                 
-                drange = list(range(0, D-patch_size[0]+1, overlap_stepsize[0]))
-                hrange = list(range(0, H-patch_size[1]+1, overlap_stepsize[1]))
-                wrange = list(range(0, W-patch_size[2]+1, overlap_stepsize[2]))
-
-
-                if (D-patch_size[0]) % overlap_stepsize[0]!= 0:
-                    drange.append(D-patch_size)
-                if (H-patch_size[1]) % overlap_stepsize[1] != 0:
-                    hrange.append(H-patch_size)
-                if (W-patch_size[2]) % overlap_stepsize[2] != 0:
-                    wrange.append(W-patch_size)
-                
-                sum_tot = torch.zeros((1, num_classes, D, H, W))
-                count_tot = torch.zeros((1, num_classes, D, H, W), dtype=torch.int32)
-                patch_ids = []
-                base_info = []
-                batch_crop = []
-                for d in drange:
-                    for h in hrange:
-                        for w in wrange:
-                            base_info.append([d,h,w])
-                            crop_vol = x_batch[:, :, d:d+patch_size[0], h:h+patch_size[1], w:w+patch_size[2]]
-                            batch_crop.append(crop_vol)
-                            
-                            if len(base_info) == batch_size:
-                                base_info = np.stack(base_info)
-                                batch_crop = torch.cat(batch_crop).float().to('cuda')
-                                pred = 0
-                                
-                                for k in range(draw):
-                                    if isinstance(model, AbstractFusion3DUNet) or isinstance(model, AbstractHVED):
-                                        draw_pred, _ = model(batch_crop, subset_idx_list=[subset_idx], valid=valid) # crop_image
-                                    elif isinstance(model, U_HeMIS):
-                                        draw_pred, _ = model(batch_crop)
-                                    else:
-                                        print('ddd')
-                                    pred += draw_pred.detach().cpu()
-                                    
-                                pred /= draw
-                                for i in range(len(base_info)):
-                                    d2 = base_info[i,0]
-                                    h2 = base_info[i,1]
-                                    w2 = base_info[i,2]
-        
-                                    sum_tot[:, :, d2:d2+patch_size[0], h2:h2+patch_size[1], w2:w2+patch_size[2]] += pred[i]
-                                    count_tot[:, :, d2:d2+patch_size[0], h2:h2+patch_size[1], w2:w2+patch_size[2]] += 1
-                            
-                                base_info = []
-                                batch_crop = []
-                                
-                if len(base_info) != 0:
-                    base_info = np.stack(base_info)
-                    batch_crop = torch.cat(batch_crop).float().to('cuda')
-                    pred = 0
-                    for k in range(draw):
-                        if isinstance(model, AbstractFusion3DUNet) or isinstance(model, AbstractHVED):
-                            draw_pred, _ = model(batch_crop, subset_idx_list=[subset_idx], valid=valid) # crop_image
-                        elif isinstance(model, U_HeMIS):
-                            draw_pred, _ = model(batch_crop)
-                        pred += draw_pred.detach().cpu()
-                    pred /= draw
-
-                    for i in range(len(base_info)):
-                        d2 = base_info[i,0]
-                        h2 = base_info[i,1]
-                        w2 = base_info[i,2]
-                        sum_tot[:, :, d2:d2+patch_size[0], h2:h2+patch_size[1], w2:w2+patch_size[2]] += pred[i]
-                        count_tot[:, :, d2:d2+patch_size[0], h2:h2+patch_size[1], w2:w2+patch_size[2]] += 1
-                        
-                results = sum_tot / count_tot
-                mask_batch = torch.squeeze(mask_batch, dim=2)
+                if len(x_batch) != 1:
+                    raise ValueError("Use one case per loader batch")
+                results = sliding_prediction(x_batch, model, subset_idx, patch_size,
+                                             overlap_stepsize, num_classes, draw, valid)
+                mask_batch = torch.squeeze(mask_batch, dim=2) if mask_batch.ndim == 6 else mask_batch
                 wt_dice = dcR(results, mask_batch)
                 tc_dice = dcR(results, mask_batch, 'TC')
                 ec_dice = dcR(results, mask_batch, 'EC')
@@ -416,7 +384,7 @@ def eval_overlap(validloader, model, subset_idx=14, draw=None, patch_size=80, ov
                     idx = np.where(results[1] == 1) # TC
                     pred[idx] = 1 # necrotic&NET
                     idx = np.where(results[2] == 1) # ET
-                    pred[idx] = 4 # ET
+                    pred[idx] = 3 # ET
                     
                     wh_mask = np.zeros((240, 240, 155), dtype=np.int32)
                     mask = np.zeros((D, H, W), dtype=np.int32)
@@ -426,7 +394,7 @@ def eval_overlap(validloader, model, subset_idx=14, draw=None, patch_size=80, ov
                     idx = np.where(mask_batch[1] == 1) # TC
                     mask[idx] = 1 # necrotic&NET
                     idx = np.where(mask_batch[2] == 1) # ET
-                    mask[idx] = 4 # ET
+                    mask[idx] = 3 # ET
                     
 #                     print(wh_pred[min_x:min_x+D, min_y:min_y+H, min_z:min_z+W].shape, pred.shape)
                     wh_pred[min_x:min_x+D, min_y:min_y+H, min_z:min_z+W] = pred
@@ -444,7 +412,7 @@ def eval_overlap(validloader, model, subset_idx=14, draw=None, patch_size=80, ov
                     idx = np.where(results[1] == 1) # TC
                     pred[idx] = 1 # necrotic&NET
                     idx = np.where(results[2] == 1) # ET
-                    pred[idx] = 4 # ET
+                    pred[idx] = 3 # ET
                     
                     subset = SUBSETS_MODALITIES[subset_idx]
                     subset_name = ''
@@ -453,9 +421,9 @@ def eval_overlap(validloader, model, subset_idx=14, draw=None, patch_size=80, ov
                     if subset[1]:
                         subset_name += 'T1'
                     if subset[2]:
-                        subset_name += 'T2'
-                    if subset[3]:
                         subset_name += 'FLAIR'
+                    if subset[3]:
+                        subset_name += 'T2'
                     
                     print("Saving " + str(cnt) + " patients...")
                     save_dir = 'robust_result/' + dir_name + '/vp' + str(cnt) + '/seg/'
@@ -477,7 +445,7 @@ def eval_overlap(validloader, model, subset_idx=14, draw=None, patch_size=80, ov
                     idx = np.where(mask_batch[1] == 1) # TC
                     gt[idx] = 1 # necrotic&NET
                     idx = np.where(mask_batch[2] == 1) # ET
-                    gt[idx] = 4 # ET
+                    gt[idx] = 3 # ET
                     if subset_idx == 14:
                         save_dir = 'robust_result/vp' + str(cnt) + '/'
                         if not os.path.exists(save_dir):
@@ -547,7 +515,7 @@ def eval_overlap_isles(validloader, model, subset_idx=14, patch_size=80, overlap
                             if len(base_info) == batch_size:
                                 base_info = np.stack(base_info)
                                 batch_crop = torch.cat(batch_crop).float().to('cuda')
-                                if isinstance(model, AbstractFusion3DUNet) or isinstance(model, AbstractHVED):
+                                if isinstance(model, AbstractFusion3DUNet):
                                     pred, _ = model(batch_crop, subset_idx_list=[subset_idx], valid=True) # crop_image
                                 elif isinstance(model, U_HeMIS):
                                     pred, _ = model(batch_crop)
@@ -568,7 +536,7 @@ def eval_overlap_isles(validloader, model, subset_idx=14, patch_size=80, overlap
                 if len(base_info) != 0:
                     base_info = np.stack(base_info)
                     batch_crop = torch.cat(batch_crop).float().to('cuda')
-                    if isinstance(model, AbstractFusion3DUNet) or isinstance(model, AbstractHVED):
+                    if isinstance(model, AbstractFusion3DUNet):
                         pred, _ = model(batch_crop, subset_idx_list=[subset_idx], valid=True) # crop_image
                     elif isinstance(model, U_HeMIS):
                         pred, _ = model(batch_crop)
@@ -712,7 +680,7 @@ def eval_overlap_recon(validloader, model, subset_idx=14, draw=None, patch_size=
                                 recon_output = 0
                                 
                                 for k in range(draw):
-                                    if isinstance(model, AbstractFusion3DUNet) or isinstance(model, AbstractHVED):
+                                    if isinstance(model, AbstractFusion3DUNet):
                                         draw_pred, _, draw_recon = model(batch_crop, subset_idx_list=[subset_idx], recon=True, valid=valid) # crop_image
                                     elif isinstance(model, U_HeMIS):
                                         drop_batch = drop.repeat(len(base_info), 1)
@@ -737,7 +705,7 @@ def eval_overlap_recon(validloader, model, subset_idx=14, draw=None, patch_size=
                     batch_crop = torch.cat(batch_crop).float().to('cuda')
                     recon_output = 0
                     for k in range(draw):
-                        if isinstance(model, AbstractFusion3DUNet) or isinstance(model, AbstractHVED):
+                        if isinstance(model, AbstractFusion3DUNet):
                             draw_pred, _, draw_recon = model(batch_crop, subset_idx_list=[subset_idx], recon=True, valid=valid) # crop_image
                         elif isinstance(model, U_HeMIS):
                             drop_batch = drop.repeat(len(base_info), 1)

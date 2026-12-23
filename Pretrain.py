@@ -24,7 +24,7 @@ from loss import DiceLoss, WeightedCrossEntropyLoss, GeneralizedDiceLoss, GANLos
 from metrics import MeanIoU, DiceCoefficient, DiceRegion, getHausdorff
 import classic_models
 # from evaluation import eval_overlap
-from BraTSdataset import GBMset
+from BraTSdataset import GBMset, subject_fingerprints
 from utils import subset_idx, seed_everything, init_weights, custom_collate_fn, print_args, load_or_initialize_training
 import csv
 from tqdm import tqdm
@@ -32,7 +32,7 @@ from torchmetrics.functional import structural_similarity_index_measure as ssim_
 # 设置CUDA的设备顺序为PCI总线ID顺序，确保多GPU环境下设备的一致性
 # os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"   
 
-def parse_args():
+def parse_args(**defaults):
     """
     解析命令行参数，用于配置模型训练的各项超参数
     """
@@ -47,7 +47,7 @@ def parse_args():
     parser.add_argument("--overlapEval_every", type=int, default=80, help="每隔多少轮进行overlap评估")
     parser.add_argument("--save_every", type=int, default=20, help="每隔多少轮保存模型")
     parser.add_argument("--save_dir", default='model', help="模型和日志保存的目录")
-    parser.add_argument("--crop_size", type=int, default=[128,192,128], help="训练时的图像裁剪大小")
+    parser.add_argument("--crop_size", type=int, nargs=3, default=[128,192,128], help="训练时的图像裁剪大小")
     parser.add_argument("--train_batch", type=int, default=1, help="训练批次大小")
     parser.add_argument("--valid_batch", type=int, default=1, help="验证批次大小")
     parser.add_argument("--overlapEval", type=bool, default=True, help="是否进行overlap评估")
@@ -55,11 +55,12 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=1, help="随机种子")
     parser.add_argument("--parallel", type=bool, default=False, help="是否启用并行训练")
     parser.add_argument("--gpus", type=int, default=1, help="GPU数量")
-    parser.add_argument("--train_dir", type=str, default='/root/autodl-tmp/BraTS2024/train', help="训练数据集地址")
-    parser.add_argument("--valid_dir", type=str, default='/root/autodl-tmp/BraTS2024/test', help="训练数据集地址")
+    parser.add_argument("--train_dir", type=str, default='./Dataset/train', help="训练数据集地址")
+    parser.add_argument("--valid_dir", type=str, default='./Dataset/val', help="训练数据集地址")
     parser.add_argument("--backup_interval", type=int, default=5, help="保存周期")    
     parser.add_argument("--out_dir", type=str, default='results_pretain', help="模型保存路径")    
-    parser.add_argument("--model_name", type=str, default='U_HVEDDuSFEmViLDFNet3D', help="模型保存路径") 
+    parser.add_argument("--model_name", type=str, default='XLSTM_HVED', help="模型保存路径")
+    parser.set_defaults(**defaults)
     args = parser.parse_args()
     
     return args
@@ -76,11 +77,11 @@ def compute_ssim(pred, target):
     ssim = ssim_fn(pred, target)
     return ssim
 
-def main():
+def main(**defaults):
     """
     主函数，处理训练流程
     """
-    args = parse_args()
+    args = parse_args(**defaults)
     seed = args.seed
     seed_everything(seed)  # 设置随机种子
     parallel = args.parallel
@@ -100,7 +101,6 @@ def main():
     backup_ckpts_dir = os.path.join(out_dir, 'backup_ckpts')  # 备份检查点的目录
     if not os.path.exists(backup_ckpts_dir):
         os.makedirs(backup_ckpts_dir)  # 如果目录不存在，则创建目录
-        os.system(f'chmod a+rwx {backup_ckpts_dir}')  # 更改目录权限
 
 
     if not os.path.exists(loss_and_metrics_path):
@@ -122,12 +122,16 @@ def main():
     # trainset = GBMset(data_dir=args.train_dir, transform=transforms(shift=0.1, flip_prob=0.5, random_crop=crop_size))
     trainset = GBMset(data_dir=args.train_dir, transform=transforms(shift=0.1, flip_prob=0.5, random_crop=crop_size), m_full=True)
     trainloader = torch.utils.data.DataLoader(trainset, batch_size=train_batch,
-                                              shuffle=True, drop_last=True, num_workers=1, pin_memory=True, collate_fn=custom_collate_fn)
+                                              shuffle=True, drop_last=True, num_workers=0, pin_memory=torch.cuda.is_available(), collate_fn=custom_collate_fn)
 
     # 定义验证集
-    validset = GBMset(data_dir=args.valid_dir, transform=transforms(random_crop=crop_size), m_full=True)
+    if not len(trainloader):
+        raise ValueError("Empty training loader. Check the batch size and dataset.")
+    validset = GBMset(data_dir=args.valid_dir, transform=transforms(random_crop=crop_size, center=True), m_full=True)
+    if set(trainset.subject_list) & set(validset.subject_list):
+        raise ValueError("Overlapping training and validation subjects")
     validloader = torch.utils.data.DataLoader(validset, batch_size=valid_batch,
-                                              shuffle=False, drop_last=True, num_workers=1, pin_memory=True, collate_fn=custom_collate_fn)
+                                              shuffle=False, drop_last=False, num_workers=0, pin_memory=torch.cuda.is_available(), collate_fn=custom_collate_fn)
     if overlapEval:
         # 定义overlap评估集
         ov_trainset = GBMset(data_dir=args.train_dir, transform=transforms())
@@ -141,7 +145,7 @@ def main():
     '''模型设置'''
     n_class = args.n_class
     # 定义模型
-    model = classic_models.find_model_using_name(args.model_name)(1, n_class, multi_stream=4, fusion_level=4, shared_recon=False,
+    model = classic_models.find_model_using_name(args.model_name)(1, n_class, multi_stream=4, fusion_level=4, shared_recon=True,
                     recon_skip=True, MVAE_reduction=True, final_sigmoid=True, f_maps=4, layer_order='ilc')
     # 冻结 srdecoder.sdecoders 模块的参数
     for param in model.srdecoder.sdecoders.parameters():
@@ -179,7 +183,6 @@ def main():
     dcR = DiceRegion()  # 区域级Dice系数
     # hdR = getHausdorff() # 区域级hd95系数
     optimizer = optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)  # 模型优化器
-    optimizer_d = optim.Adam(disc.parameters(), lr=learning_rate, weight_decay=weight_decay)  # 判别器优化器
     # 检查是继续训练还是从头开始
     epoch_start, best_vloss = load_or_initialize_training(model, optimizer, latest_ckpt_path, train_with_val=True, pretrain=True)
     print(f'epoch_start:{epoch_start}')
@@ -187,13 +190,13 @@ def main():
     # 学习率调度器
     lambda1 = lambda epoch: (1 - epoch / num_epochs)**0.9
     sch = lr_scheduler.LambdaLR(optimizer, lr_lambda=[lambda1])
-    sch_d = lr_scheduler.LambdaLR(optimizer_d, lr_lambda=[lambda1])
     
     save_dir = f'{args.save_dir}/{args.model_name}/'
     if not os.path.exists(save_dir):
         os.makedirs(save_dir)  # 创建保存模型的目录
     
     for epoch in range(epoch_start, args.num_epochs+1):
+        validate = epoch < 5 or epoch % validate_every == 0 or epoch == num_epochs
         epoch_loss = 0.0
 
         model.train()  # 设为训练模式
@@ -244,17 +247,16 @@ def main():
                 # 累加每轮的损失和Dice系数
                 epoch_loss += loss.item()
 
-            perf_counter = time.perf_counter() - start_perf_counter
-            process_time = time.process_time() - start_process_time
-            epoch_loss /= len(trainloader)  # 平均损失
+        perf_counter = time.perf_counter() - start_perf_counter
+        process_time = time.process_time() - start_process_time
+        epoch_loss /= len(trainloader)  # 平均损失
 
-            train_loss.append(epoch_loss)
+        train_loss.append(epoch_loss)
 
         va_loss = 0.0
-        valid_psnr = []
-        valid_ssim = []
+        avg_psnr_f = avg_ssim_f = avg_psnr_m = avg_ssim_m = 0.0
         # 验证模型
-        if epoch<5 or (epoch + 1) % validate_every == 0:
+        if validate:
             with torch.no_grad():
                 model.eval()
                 disc.eval()
@@ -272,8 +274,8 @@ def main():
 
                     f_recon_outputs = torch.cat(f_recon_outputs,dim=1)
                     m_recon_outputs = torch.cat(m_recon_outputs,dim=1)
-                    f_recon_loss = l2_loss(f_recon_outputs, mask_batch)  
-                    m_recon_loss = l2_loss(m_recon_outputs, x_m_batch) 
+                    f_recon_loss = l2_loss(f_recon_outputs, x_batch)
+                    m_recon_loss = l2_loss(m_recon_outputs, x_batch)
                     va_loss += f_recon_loss.item() + m_recon_loss.item()
 
                     # 计算 PSNR 和 SSIM
@@ -283,8 +285,8 @@ def main():
                     ssim_m = compute_ssim(m_recon_outputs.detach(), x_batch.detach())
                     avg_psnr_f += psnr_f.item()
                     avg_ssim_f += ssim_f.item()
-                    avg_psnr_f += psnr_m.item()
-                    avg_ssim_f += ssim_m.item()
+                    avg_psnr_m += psnr_m.item()
+                    avg_ssim_m += ssim_m.item()
                 # 计算验证集的平均 PSNR 和 SSIM
                 avg_psnr_f /= len(validloader)
                 avg_ssim_f /= len(validloader)
@@ -292,25 +294,22 @@ def main():
                 avg_ssim_m /= len(validloader)
 
                 # 保存验证集的损失和指标
+                va_loss /= len(validloader)
                 valid_loss.append(va_loss)
-                valid_psnr_f.append(avg_psnr_f)
-                valid_ssim_f.append(avg_ssim_f)
-                valid_psnr_m.append(avg_psnr_m)
-                valid_ssim_m.append(avg_ssim_m)
-
-            # 保存模型检查点
 
         checkpoint = {
                 'epoch': epoch,
                 'model_sd': model.state_dict(),
                 'optim_sd': optimizer.state_dict(),
-                'model': model,
+                'model_name': args.model_name,
+                'train_subjects': subject_fingerprints(trainset.subject_list),
+                'val_subjects': subject_fingerprints(validset.subject_list),
                 'vloss': best_vloss,
                 # 'hd95': best_hd95
             }
         if epoch % args.backup_interval == 0:
             torch.save(checkpoint, os.path.join(backup_ckpts_dir, f'epoch{epoch}.pth.tar'))  # 定期备份
-        if va_loss < best_vloss:
+        if validate and va_loss < best_vloss:
             best_vloss = va_loss
             print('New best validation loss!')
             checkpoint['vloss'] = best_vloss
@@ -323,17 +322,17 @@ def main():
         print('Saving model checkpoint...')
         torch.save(checkpoint, latest_ckpt_path)  # 保存最新的检查点
 
-        if epoch == 0:
+        if epoch == 1:
             print(f'perf_counter per epoch : {time.strftime("%H:%M:%S", time.gmtime(perf_counter))}')
             print(f'process_time per epoch : {time.strftime("%H:%M:%S", time.gmtime(process_time))}')
         
         mesg = ''
-        if epoch<5 or (epoch + 1) % validate_every == 0:
+        if validate:
             print_mesg = str('Epoch [{}/{}], Train_Loss: {:.4f}, valid_psnr_f: {:.4f}, valid_ssim_f: {:.4f}, valid_psnr_m: {:.4f}, valid_ssim_m: {:.4f}'
-                  .format(epoch + 1, num_epochs, epoch_loss, avg_psnr_f, avg_ssim_f, avg_psnr_m, avg_ssim_m))
+                  .format(epoch, num_epochs, epoch_loss, avg_psnr_f, avg_ssim_f, avg_psnr_m, avg_ssim_m))
             with open(loss_and_metrics_path, mode='a', newline='') as csvfile:
                 writer = csv.writer(csvfile)
-                writer.writerow([epoch + 1, epoch_loss, avg_psnr_f, avg_ssim_f, avg_psnr_m, avg_ssim_m])  # 写入表头
+                writer.writerow([epoch, epoch_loss, avg_psnr_f, avg_ssim_f, avg_psnr_m, avg_ssim_m])  # 写入表头
             print(print_mesg)
             mesg += print_mesg + '\n' 
         
@@ -363,7 +362,6 @@ def main():
 
         # 调整学习率
         sch.step()
-        sch_d.step()
 
 
     

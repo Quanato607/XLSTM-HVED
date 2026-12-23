@@ -6,7 +6,7 @@ import torch.nn as nn
 from torch.nn import functional as F
 from itertools import chain, combinations
 import numpy as np
-from UxLSTM.nnunetv2.nets.UxLSTMEnc_3d import ViLLayer
+from UxLSTM.nnunetv2.nets.vil_layer import ViLLayer
 from buildingblocks import BasicConv, SingleConv, Encoder, Decoder, DoubleConv, ExtResNetBlock, FusionBlock, discriminator_block, \
                             ZeroLayerF, Reshape, VAEUp, SpatialGate, ProductOfExperts, ProductOfExperts2, FusionModule, DoubleConv_ViL
 from utils import number_of_features_per_level
@@ -509,7 +509,6 @@ class AbstractFusion3DUNet(nn.Module):
 
     def forward(self, x, subset_idx_list=[14], instance_missing=False, drop=None, seg=True, recon=False, valid=False):
         N, C, D, H, W = x.shape
-        x_0 = x
         if instance_missing: # instance missing
             if drop is None:
                 drop = torch.sum(x, [2,3,4]) == 0
@@ -517,10 +516,10 @@ class AbstractFusion3DUNet(nn.Module):
             drop = np.array([True if k in SUBSETS_MODALITIES[subset_idx_list[0]] else False for k in range(4)]) == False
 #             x[:, drop] = 0 # drop
             drop = np.expand_dims(drop, 0).repeat(N, axis=0)
-            drop = torch.from_numpy(drop).cuda()
-        x_list = []
-        for i in range(self.multi_stream):
-            x_list.append(x[:, i:i+1])
+            drop = torch.from_numpy(drop).to(x.device)
+        # All paths, including the raw skip connection, must see the same subset.
+        x_0 = x.masked_fill(drop[:, :, None, None, None], 0)
+        x_list = [x_0[:, i:i+1] for i in range(self.multi_stream)]
         
         # encoder part
         rec_enc_features = []

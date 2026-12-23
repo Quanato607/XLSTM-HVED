@@ -33,22 +33,18 @@ def all_subsets(l):
 
 SUBSETS_MODALITIES = all_subsets(MODALITIES) # ex) [True, True, True, True]
 
-def subset_idx(subset_size=[4]):
-    idx_list = []
+def subset_idx(subset_size=(4,)):
+    """Sample from every nonempty subset with the requested cardinality."""
+    choices = []
     for size in subset_size:
-        if size == 1:
-            start, end = 0, 4
-        elif size == 2:
-            start, end = 4, 10
-        elif size == 3:
-            start, end = 10, 13
-        elif size == 4:
-            start, end = 13, 14
-        subset_index = np.random.choice(range(start, end), replace=False).tolist()
-        if not subset_index in idx_list:
-            idx_list.append(subset_index)
-            
-    return idx_list
+        candidates = np.flatnonzero(SUBSETS_MODALITIES.sum(axis=1) == size)
+        if not len(candidates):
+            raise ValueError("Expected a subset size between one and four")
+        index = int(np.random.choice(candidates))
+        if index not in choices:
+            choices.append(index)
+    return choices
+
 
 def print_args(args):
     print("========== 参数列表 ==========")
@@ -123,7 +119,7 @@ def load_or_initialize_training(model, optimizer, latest_ckpt_path, train_with_v
             print('Pretraining weights found. Loading weights...')
             assert os.path.exists(pretrain_weights), "weights file: '{}' not exist.".format(pretrain_weights)
             # weights_dict = torch.load(pretrain_weights, map_location=torch.device("cuda" if torch.cuda.is_available() else "cpu"))
-            checkpoint = torch.load(pretrain_weights)
+            checkpoint = torch.load(pretrain_weights, map_location="cpu", weights_only=True)
             # 删除不需要的权重
             # del_keys = ['head.layers.1.base_weight', 'head.layers.1.spline_weight','head.layers.1.spline_scaler']
             # for k in del_keys:
@@ -135,7 +131,10 @@ def load_or_initialize_training(model, optimizer, latest_ckpt_path, train_with_v
             # state_dict.pop('srdecoder.rfinals.0.bias', None)
             # state_dict.pop('srdecoder.sfinals.0.weight', None)
             # state_dict.pop('srdecoder.sfinals.0.bias', None)
-            print(model.load_state_dict(state_dict, strict=False))
+            target = getattr(model, 'module', model)
+            if all(k.startswith('module.') for k in state_dict):
+                state_dict = {k[7:]: value for k, value in state_dict.items()}
+            target.load_state_dict(state_dict, strict=True)
             print()
         print('No training checkpoint found. Will start training from scratch.')
     else:

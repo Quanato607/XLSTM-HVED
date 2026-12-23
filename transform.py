@@ -7,7 +7,7 @@ from skimage.transform import rescale
 import numpy as np
 import torch
 
-def transforms(scale=None, angle=None, shift=None, flip_prob=None, random_crop=None, normalize=True):
+def transforms(scale=None, angle=None, shift=None, flip_prob=None, random_crop=None, normalize=True, center=False):
     transform_list = []
     if scale is not None:
         transform_list.append(IntensityScale(scale))
@@ -19,7 +19,7 @@ def transforms(scale=None, angle=None, shift=None, flip_prob=None, random_crop=N
         transform_list.append(RandomFlip(flip_prob))
 #     transform_list.append(RandomRotate90())
     if random_crop is not None:
-        transform_list.append(Random_Crop_3D(random_crop))
+        transform_list.append(Random_Crop_3D(random_crop, center=center))
     if normalize:
         transform_list.append(Normalize())  # 将数据归一化到 [0, 1] 或 [-1, 1]
     transform_list.append(SegToMask())
@@ -111,7 +111,7 @@ class RandomFlip:
 
         for axis in self.axes:
             if np.random.uniform() > self.axis_prob:
-                mask = np.flip(mask, axis)
+                mask = np.flip(mask, axis + 1)
                 channels = [np.flip(img[c], axis) for c in range(img.shape[0])]
                 img = np.stack(channels, axis=0)
 
@@ -212,45 +212,21 @@ class RandomRotate:
     
 class Random_Crop_3D:
 
-    def __init__(self, crop_size=64, **kwargs):
-        self.crop_size = crop_size
+    def __init__(self, crop_size=64, center=False):
+        self.crop_size = [crop_size] * 3 if isinstance(crop_size, int) else crop_size
+        self.center = center
 
     def __call__(self, x):
         img, mask = x
-        if type(self.crop_size) not in (tuple, list):
-            self.crop_size = [self.crop_size] * 3
-        
-        # print(f'img:{img.shape}')
-        if img.shape[1] == 1:
-            img = np.squeeze(img)
+        slices = []
+        for size, width in zip(img.shape[-3:], self.crop_size):
+            if width > size or width < 1:
+                raise ValueError("Crop must fit the input volume")
+            start = (size - width) // 2 if self.center else np.random.randint(size - width + 1)
+            slices.append(slice(start, start + width))
+        key = (Ellipsis, *slices)
+        return img[key], mask[key]
 
-        if mask.shape[1] == 1:
-            mask = np.squeeze(mask)
-            
-        if self.crop_size[0] < img.shape[1]:
-            lb_z = np.random.randint(0, img.shape[1] - self.crop_size[0])
-        elif self.crop_size[0] == img.shape[1]:
-            lb_z = 0
-        else:
-            raise ValueError("crop_size[0] must be smaller or equal to the images z dimension")
-
-        if self.crop_size[1] < img.shape[2]:
-            lb_y = np.random.randint(0, img.shape[2] - self.crop_size[1])
-        elif self.crop_size[1] == img.shape[2]:
-            lb_y = 0
-        else:
-            raise ValueError("crop_size[1] must be smaller or equal to the images y dimension")
-
-        if self.crop_size[2] < img.shape[3]:
-            lb_x = np.random.randint(0, img.shape[3] - self.crop_size[2])
-        elif self.crop_size[2] == img.shape[3]:
-            lb_x = 0
-        else:
-            raise ValueError("crop_size[2] must be smaller or equal to the images x dimension")
-
-        return img[:, lb_z:lb_z + self.crop_size[0], lb_y:lb_y + self.crop_size[1],
-                    lb_x:lb_x + self.crop_size[2]], mask[:, lb_z:lb_z + self.crop_size[0], lb_y:lb_y + self.crop_size[1], lb_x:lb_x + self.crop_size[2]]
-    
 
 class SegToMask:
     """
@@ -263,19 +239,8 @@ class SegToMask:
     def __call__(self, x):
         img, m = x
         
-        # get the segmentation mask
-        # 4 mask -> sofrmax
-        
-#         mask1 = (m == 0).astype('uint8') # bg
-#         mask2 = (m == 1).astype('uint8') # necrotic
-#         mask3 = (m == 2).astype('uint8') # edema
-#         mask4 = (m == 4).astype('uint8') # et
-#         results = [mask1, mask2, mask3, mask4]
-        
-        # 3 mask -> sigmoid
-        mask1 = (m > 0).astype('uint8')  # WT，所有非背景区域
-        mask2 = ((m == 1) | (m == 2) | (m == 3)).astype('uint8')  # TC，包含标签 1 和 2
-        mask3 = (m == 1).astype('uint8')  # ET，增强肿瘤应该是标签 1
-        results = [mask1, mask2, mask3]
-
-        return img, np.stack(results, axis=0)
+        # BraTS GLI 2024: NETC=1, SNFH=2, ET=3, cavity=4 (excluded).
+        if not np.isin(m, [0, 1, 2, 3, 4]).all():
+            raise ValueError("Unexpected BraTS GLI label")
+        masks = (np.isin(m, [1, 2, 3]), np.isin(m, [1, 3]), m == 3)
+        return img, np.stack(masks, axis=0).astype('uint8')

@@ -13,19 +13,11 @@ cfgs = {
     'XLSTM_HVED_woViL': XLSTM_HVED_woViL, 
     'XLSTM_HVED_woDuSFE': XLSTM_HVED_woDuSFE,
     'XLSTM_HVED_woSMVAE': XLSTM_HVED_woSMVAE,
-    'XLSTM_HVED_drop_vil': XLSTM_HVED_drop_vil,
-    'RA_HVED': RA_HVED,
     'XLSTM_HVED_missing1': XLSTM_HVED,
-    'XLSTM_HVED_woME_VAEback': XLSTM_HVED_woME_VAEback,
-    'XLSTM_HVED_woME_VAEback_woViL': XLSTM_HVED_woME_VAEback_woViL,
-    'XLSTM_HVED_woME_VAEback_CK': XLSTM_HVED_woME_VAEback_CK,
-    'XLSTM_HVED_woME_VAEback_ViLAtt': XLSTM_HVED_woME_VAEback_ViLAtt,
-    'XLSTM_HVED_woME_VAEback_ViLAtt_woskip_vil_m1': XLSTM_HVED_woME_VAEback_ViLAtt,
-    'XLSTM_HVED_woME_VAEback_ViLAtt_DC': XLSTM_HVED_woME_VAEback_ViLAtt,
-    'XLSTM_HVED_woME_VAEback_ViLAtt_DC_noPretrain': XLSTM_HVED_woME_VAEback_ViLAtt
-
-    
 }
 
-def find_model_using_name(model_name):   
+
+def find_model_using_name(model_name):
+    if model_name not in cfgs:
+        raise ValueError(f"Unavailable model {model_name!r}. Available: {sorted(cfgs)}")
     return cfgs[model_name]

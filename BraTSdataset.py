@@ -1,4 +1,5 @@
 import numpy as np
+import hashlib
 from torch.utils.data import Dataset, DataLoader
 import h5py
 from utils import compute_sdm
@@ -273,6 +274,11 @@ class ISLESset(Dataset):
         return X, missing, mask.astype('float'), bg_info
 
 
+def subject_fingerprints(names):
+    """Store matchable split identifiers without putting directory names in checkpoints."""
+    return sorted(hashlib.sha256(name.encode()).hexdigest() for name in names)
+
+
 class GBMset(Dataset):
     """
     GBM数据集类，用于加载多模态脑部肿瘤数据集，继承自PyTorch的Dataset类。
@@ -300,7 +306,10 @@ class GBMset(Dataset):
             self.full_idx = np.where(np.sum(modal_check, 1) == 4)[0]  # 找到完整模态的索引
         
         self.data_dir = data_dir
-        self.subject_list = os.listdir(data_dir)
+        self.subject_list = sorted(name for name in os.listdir(data_dir)
+                                   if not name.startswith('.') and os.path.isdir(os.path.join(data_dir, name)))
+        if not self.subject_list:
+            raise ValueError(f"No subjects found in {data_dir}")
 
     def __len__(self):
         return len(self.subject_list)
@@ -357,37 +366,17 @@ class GBMset(Dataset):
         
         subject_name = self.subject_list[index]
 
-        try:
-            imgs, seg = self.load_subject_data(subject_name)
-        except Exception as e:
-            print(f"Error {e} loading {subject_name}, skipping.")
-            return None  # 或者返回一个默认值
-
-        # imgs = [znorm_rescale(img) for img in imgs]
-        # imgs = [center_crop(img) for img in imgs]
-        imgs = [x[None, ...] for x in imgs]
-        imgs = [np.ascontiguousarray(x, dtype=np.float32) for x in imgs]
-        imgs = [torch.from_numpy(x) for x in imgs]
-
-        # seg = center_crop(seg)
-        seg = seg[None, ...]
-        seg = np.ascontiguousarray(seg)
-        seg = torch.from_numpy(seg)
-
-        '生成一个样本数据'
-        if self.modal_check is not None:
-            modal_check_orig = self.modal_check[index]
-            modal_check = self.modal_check[index].copy()
-            # 随机删除模态
-            for i in range(4):
-                if modal_check[i] == 1 and np.sum(modal_check) > 1:
-                    modal_check[i] = np.random.randint(2)
-        else:
-            modal_check_orig = None
-            modal_check = np.random.randint(2, size=(4))
-
+        imgs, seg = self.load_subject_data(subject_name)
+        X = np.stack(imgs).astype(np.float32)
+        mask = seg[None, ...]
         if self.transform:
-            X, mask = self.transform((np.stack(imgs), np.stack(seg)))
+            X, mask = self.transform((X, mask))
+        modal_check_orig = None if self.modal_check is None else self.modal_check[index]
+        modal_check = np.random.randint(2, size=4)
+        if modal_check_orig is not None:
+            modal_check *= modal_check_orig
+            if not np.any(modal_check):
+                modal_check = modal_check_orig.copy()
         if self.sdm:
             sdm_gt = compute_sdm(mask[None])[0]  # 计算SDM
         
@@ -425,7 +414,7 @@ class GBMset(Dataset):
         if self.sdm:
             return X, missing, (mask, sdm_gt), background_info(X)
         else:
-            return X, missing, mask, background_info(X)
+            return X, missing, mask, (0, 0, 0)
 
 
 class GBMValidset(Dataset):

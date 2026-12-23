@@ -24,14 +24,14 @@ from loss import DiceLoss, WeightedCrossEntropyLoss, GeneralizedDiceLoss, GANLos
 from metrics import MeanIoU, DiceCoefficient, DiceRegion, getHausdorff
 import classic_models
 # from evaluation import eval_overlap
-from BraTSdataset import GBMset
+from BraTSdataset import GBMset, subject_fingerprints
 from utils import subset_idx, seed_everything, init_weights, custom_collate_fn, print_args, load_or_initialize_training
 import csv
 from tqdm import tqdm
 # 设置CUDA的设备顺序为PCI总线ID顺序，确保多GPU环境下设备的一致性
 # os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"   
 
-def parse_args():
+def parse_args(**defaults):
     """
     解析命令行参数，用于配置模型训练的各项超参数
     """
@@ -46,7 +46,7 @@ def parse_args():
     parser.add_argument("--overlapEval_every", type=int, default=80, help="每隔多少轮进行overlap评估")
     parser.add_argument("--save_every", type=int, default=5, help="每隔多少轮保存模型")
     parser.add_argument("--save_dir", default='model', help="模型和日志保存的目录")
-    parser.add_argument("--crop_size", type=int, default=[128,192,128], help="训练时的图像裁剪大小")
+    parser.add_argument("--crop_size", type=int, nargs=3, default=[128,192,128], help="训练时的图像裁剪大小")
     parser.add_argument("--train_batch", type=int, default=1, help="训练批次大小")
     parser.add_argument("--valid_batch", type=int, default=1, help="验证批次大小")
     parser.add_argument("--overlapEval", type=bool, default=True, help="是否进行overlap评估")
@@ -54,23 +54,24 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=1, help="随机种子")
     parser.add_argument("--parallel", type=bool, default=False, help="是否启用并行训练")
     parser.add_argument("--gpus", type=int, default=1, help="GPU数量")
-    parser.add_argument("--train_dir", type=str, default='/root/autodl-tmp/BraTS2024/train', help="训练数据集地址")
-    parser.add_argument("--valid_dir", type=str, default='/root/autodl-tmp/BraTS2024/test', help="训练数据集地址")
+    parser.add_argument("--train_dir", type=str, default='./Dataset/train', help="训练数据集地址")
+    parser.add_argument("--valid_dir", type=str, default='./Dataset/val', help="训练数据集地址")
     parser.add_argument("--backup_interval", type=int, default=5, help="保存周期")    
     parser.add_argument("--out_dir", type=str, default='results', help="模型保存路径")    
-    parser.add_argument("--model_name", type=str, default='XLSTM_HVED_woSMVAE', help="模型保存路径") 
+    parser.add_argument("--model_name", type=str, default='XLSTM_HVED', help="模型保存路径")
     parser.add_argument("--pretrain_weights", type=str, default='', help="预训练权重保存路径")
+    parser.set_defaults(**defaults)
     args = parser.parse_args()
     
     return args
 
 
-def main():
+def main(**defaults):
 
     """
     主函数，处理训练流程
     """
-    args = parse_args()
+    args = parse_args(**defaults)
     seed = args.seed
     seed_everything(seed)  # 设置随机种子
     parallel = args.parallel
@@ -90,7 +91,6 @@ def main():
     backup_ckpts_dir = os.path.join(out_dir, 'backup_ckpts')  # 备份检查点的目录
     if not os.path.exists(backup_ckpts_dir):
         os.makedirs(backup_ckpts_dir)  # 如果目录不存在，则创建目录
-        os.system(f'chmod a+rwx {backup_ckpts_dir}')  # 更改目录权限
 
     # 写入 CSV 日志文件的表头
     eval_region_names = []
@@ -104,7 +104,7 @@ def main():
             # writer.writerow(['Epoch', 'Training Loss', 'Validation Loss', 'Mean Dice'] + dice_eval_region_names )  # 写入表头
             writer.writerow(['Epoch', 'Train_Loss', 'Train_dice', 'Train_wt_dice', 'Train_tc_dice', 'Train_ec_dice',
             'Valid_Loss', 'Valid_dice', 'Valid_wt_dice', 'Valid_tc_dice', 'Valid_ec_dice',
-            'Valid_wt_dice', 'Valid_tc_dice', 'Valid_ec_dice']) 
+            'Missing_wt_dice', 'Missing_tc_dice', 'Missing_ec_dice'])
 
 
     # 输出训练的基本信息
@@ -120,12 +120,16 @@ def main():
     # trainset = GBMset(data_dir=args.train_dir, transform=transforms(shift=0.1, flip_prob=0.5, random_crop=crop_size))
     trainset = GBMset(data_dir=args.train_dir, transform=transforms(shift=0.1, flip_prob=0.5, random_crop=crop_size), m_full=True)
     trainloader = torch.utils.data.DataLoader(trainset, batch_size=train_batch,
-                                              shuffle=True, drop_last=True, num_workers=1, pin_memory=True, collate_fn=custom_collate_fn)
+                                              shuffle=True, drop_last=True, num_workers=0, pin_memory=torch.cuda.is_available(), collate_fn=custom_collate_fn)
 
     # 定义验证集
-    validset = GBMset(data_dir=args.valid_dir, transform=transforms(random_crop=crop_size), m_full=True)
+    if not len(trainloader):
+        raise ValueError("Empty training loader. Check the batch size and dataset.")
+    validset = GBMset(data_dir=args.valid_dir, transform=transforms(random_crop=crop_size, center=True), m_full=True)
+    if set(trainset.subject_list) & set(validset.subject_list):
+        raise ValueError("Overlapping training and validation subjects")
     validloader = torch.utils.data.DataLoader(validset, batch_size=valid_batch,
-                                              shuffle=False, drop_last=True, num_workers=1, pin_memory=True, collate_fn=custom_collate_fn)
+                                              shuffle=False, drop_last=False, num_workers=0, pin_memory=torch.cuda.is_available(), collate_fn=custom_collate_fn)
     if overlapEval:
         # 定义overlap评估集
         ov_trainset = GBMset(data_dir=args.train_dir, transform=transforms())
@@ -193,6 +197,7 @@ def main():
         os.makedirs(save_dir)  # 创建保存模型的目录
     
     for epoch in range(epoch_start, args.num_epochs+1):
+        validate = epoch < 5 or epoch % validate_every == 0 or epoch == num_epochs
         epoch_loss = 0.0
         tr_dice = 0.0
         tr_wt_dice = 0.0
@@ -295,16 +300,16 @@ def main():
                 tr_tc_dice += tc_dice.item()
                 tr_ec_dice += ec_dice.item()
 
-            perf_counter = time.perf_counter() - start_perf_counter
-            process_time = time.process_time() - start_process_time
-            epoch_loss /= len(trainloader)  # 平均损失
-            tr_dice /= len(trainloader)
-            tr_wt_dice /= len(trainloader)
-            tr_tc_dice /= len(trainloader)
-            tr_ec_dice /= len(trainloader)
+        perf_counter = time.perf_counter() - start_perf_counter
+        process_time = time.process_time() - start_process_time
+        epoch_loss /= len(trainloader)  # 平均损失
+        tr_dice /= len(trainloader)
+        tr_wt_dice /= len(trainloader)
+        tr_tc_dice /= len(trainloader)
+        tr_ec_dice /= len(trainloader)
 
-            train_loss.append(epoch_loss)
-            train_dice.append(tr_dice)
+        train_loss.append(epoch_loss)
+        train_dice.append(tr_dice)
 
         va_loss = 0.0
         va_dice = 0.0
@@ -316,7 +321,7 @@ def main():
         va_ec_dice_m = 0.0
 
         # 验证模型
-        if epoch<5 or (epoch + 1) % validate_every == 0:
+        if validate:
             with torch.no_grad():
                 model.eval()
                 disc.eval()
@@ -371,19 +376,21 @@ def main():
                 'epoch': epoch,
                 'model_sd': model.state_dict(),
                 'optim_sd': optimizer.state_dict(),
-                'model': model,
+                'model_name': args.model_name,
+                'train_subjects': subject_fingerprints(trainset.subject_list),
+                'val_subjects': subject_fingerprints(validset.subject_list),
                 'vloss': best_vloss,
                 'dice': best_dice,
                 # 'hd95': best_hd95
             }
         if epoch % args.backup_interval == 0:
             torch.save(checkpoint, os.path.join(backup_ckpts_dir, f'epoch{epoch}.pth.tar'))  # 定期备份
-        if va_loss < best_vloss:
+        if validate and va_loss < best_vloss:
             best_vloss = va_loss
             print('New best validation loss!')
             checkpoint['vloss'] = best_vloss
             torch.save(checkpoint, best_vloss_ckpt_path)  # 保存最优验证损失的检查点
-        if va_dice > best_dice:
+        if validate and va_dice > best_dice:
             best_dice = va_dice
             print('New best dice score!')
             checkpoint['dice'] = best_dice
@@ -396,21 +403,21 @@ def main():
         print('Saving model checkpoint...')
         torch.save(checkpoint, latest_ckpt_path)  # 保存最新的检查点
 
-        if epoch == 0:
+        if epoch == 1:
             print(f'perf_counter per epoch : {time.strftime("%H:%M:%S", time.gmtime(perf_counter))}')
             print(f'process_time per epoch : {time.strftime("%H:%M:%S", time.gmtime(process_time))}')
         
         mesg = ''
-        if epoch<5 or (epoch + 1) % validate_every == 0:
+        if validate:
             print_mesg = str('Epoch [{}/{}], Train_Loss: {:.4f}, Train_dice: {:.4f}, Train_wt_dice: {:.4f}, Train_tc_dice: {:.4f}, Train_ec_dice: {:.4f},\
                   \nValid_Loss: {:.4f}, Valid_dice: {:.4f}, Valid_wt_dice: {:.4f}, Valid_tc_dice: {:.4f}, Valid_ec_dice: {:.4f},\
                   \nValid_wt_dice: {:.4f}, Valid_tc_dice: {:.4f}, Valid_ec_dice: {:.4f}'
-                  .format(epoch + 1, num_epochs, epoch_loss, tr_dice, tr_wt_dice, tr_tc_dice, tr_ec_dice,
+                  .format(epoch, num_epochs, epoch_loss, tr_dice, tr_wt_dice, tr_tc_dice, tr_ec_dice,
                           va_loss, va_dice, va_wt_dice, va_tc_dice, va_ec_dice,
                          va_wt_dice_m, va_tc_dice_m, va_ec_dice_m))
             with open(loss_and_metrics_path, mode='a', newline='') as csvfile:
                 writer = csv.writer(csvfile)
-                writer.writerow([epoch + 1, epoch_loss, tr_dice, tr_wt_dice, tr_tc_dice, tr_ec_dice,
+                writer.writerow([epoch, epoch_loss, tr_dice, tr_wt_dice, tr_tc_dice, tr_ec_dice,
                           va_loss, va_dice, va_wt_dice, va_tc_dice, va_ec_dice,
                          va_wt_dice_m, va_tc_dice_m, va_ec_dice_m])  # 写入表头
             print(print_mesg)

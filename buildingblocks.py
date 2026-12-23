@@ -4,7 +4,7 @@ import torch
 from torch import nn as nn
 from torch.nn import functional as F
 from torch.autograd import Function
-from UxLSTM.nnunetv2.nets.UxLSTMEnc_3d import ViLLayer
+from UxLSTM.nnunetv2.nets.vil_layer import ViLLayer
 
 
 '''

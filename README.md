@@ -11,27 +11,34 @@ The XLSTM-HVED is a PyTorch-based model for cross-modal brain tumor segmentation
 - NVIDIA GPU (memory>=18G) + CUDA cuDNN
 
 ## How to train
-### Preparation of the data and environment
-You only need to put the BraTS2024 Dataset into ./Dataset and divide it to train and test. Then use requirements.txt to install environment.
-```
-pip install requirements.txt
-```
+### Data and dependencies
 
-### Pretrain Recon decoder of XLSTM-HVED
-```
+Install PyTorch and the matching torchvision build for your platform, then run
+`python -m pip install -r requirements.txt`. Use separate subject directories
+under `Dataset/train`, `Dataset/val`, and `Dataset/test`. Each case contains
+`<case>-{t1c,t1n,t2f,t2w,seg}.nii.gz` files, aligned on a 1 mm grid. Input order
+is T1c, T1, FLAIR, T2. The BraTS 2024 GLI region mapping is WT = {1,2,3},
+TC = {1,3}, ET = {3}. Label 4 is the resection cavity and is excluded.
+Remap other label conventions before training.
+
+### Training and evaluation
+
+```sh
 python Pretrain.py
+python train.py --pretrain_weights results_pretain/XLSTM_HVED/best_vloss_ckpt.pth.tar
+python test.py --pretrain_weights results/XLSTM_HVED/best_dice_ckpt.pth.tar
 ```
 
-### Train XLSTM-HVED
-```
-python train.py
-```
-
-
-### Evaluate the model
-```
-python test.py
-```
+Pretraining is optional. Use a new output directory when changing label conventions.
+All three commands default to the available XLSTM_HVED class. Old checkpoints
+for unavailable variants require their original implementations. Test loading
+is strict and expects a state-dict checkpoint under `model_sd`.
+Validation uses a center crop. Testing covers the full volume in windows for
+all 15 nonempty combinations, one case per batch. Match columns by modality
+name. The HD95 evaluation uses the maximum of the two directed 95th percentiles
+on Sobel surfaces. It returns zero if either mask is empty, including a miss
+or a false positive. This convention can understate errors. These code changes
+do not constitute a rerun of the published experiments.
 
 ## Citation
 ```
